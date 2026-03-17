@@ -7,6 +7,10 @@ from collections.abc import Callable
 from src.competition.generators.global_popularity import GlobalPopularityGenerator
 from src.competition.generators.user_author import UserAuthorGenerator
 from src.competition.generators.user_genre import UserGenrePopularityGenerator
+from src.competition.generators.user_recent_genre import UserRecentGenreGenerator
+from src.competition.generators.user_post_incident import UserPostIncidentGenerator
+from src.competition.generators.hybrid_profile import HybridProfileGenerator
+from src.competition.generators.user_publisher import UserPublisherGenerator
 
 GeneratorFactory = Callable[[dict[str, float], bool], object]
 
@@ -36,7 +40,6 @@ GENERATOR_REGISTRY: dict[str, GeneratorFactory] = {
     "user_author": _build_user_author,
 }
 
-
 def build_generator(name: str, params: dict[str, float], tqdm_enabled: bool = False) -> object:
     """Instantiate a configured generator factory by name.
 
@@ -57,11 +60,6 @@ def build_generator(name: str, params: dict[str, float], tqdm_enabled: bool = Fa
         available = ", ".join(sorted(GENERATOR_REGISTRY))
         raise ValueError(f"Unknown generator name: {name}. Available: {available}") from exc
     return factory(params, tqdm_enabled)
-
-from src.competition.generators.user_recent_genre import UserRecentGenreGenerator
-from src.competition.generators.user_post_incident import UserPostIncidentGenerator
-from src.competition.generators.hybrid_profile import HybridProfileGenerator
-
 
 def _build_user_recent_genre(params: dict[str, float], tqdm_enabled: bool) -> object:
     return UserRecentGenreGenerator(
@@ -103,3 +101,11 @@ GENERATOR_REGISTRY: dict[str, GeneratorFactory] = {
     "user_post_incident": _build_user_post_incident,
     "hybrid_profile": _build_hybrid_profile,
 }
+
+def _build_user_publisher(params: dict[str, float], tqdm_enabled: bool) -> object:
+    return UserPublisherGenerator(
+        publisher_smoothing=float(params.get("publisher_smoothing", 1.0)),  # ← ПРАВИЛЬНО
+        show_progress=tqdm_enabled,
+    )
+
+GENERATOR_REGISTRY["user_publisher"] = _build_user_publisher
