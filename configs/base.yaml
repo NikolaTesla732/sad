@@ -7,7 +7,7 @@ pipeline:
   recent_days: 30
 
 candidates:
-  per_generator_k: 200
+  per_generator_k: 300
   generators:
     - name: global_popularity
       params: {}
@@ -17,13 +17,28 @@ candidates:
     - name: user_author
       params:
         author_smoothing: 1.0
+    - name: user_recent_genre
+      params:
+        genre_smoothing: 1.0
+    - name: user_post_incident
+      params:
+        genre_smoothing: 1.0
+        author_smoothing: 1.0
+        post_weight: 0.7
+    - name: hybrid_profile
+      params:
+        weights:
+          genre_before: 0.3
+          author_before: 0.3
+          genre_post: 0.2
+          author_post: 0.2
+        smoothing: 1.0
 
 ranking:
   source_weights:
     global_popularity: 1.0
     user_genre: 1.0
     user_author: 1.0
-
-validation:
-  pseudo_incident_days: 14
-
+    user_recent_genre: 1.2
+    user_post_incident: 1.5
+    hybrid_profile: 1.3

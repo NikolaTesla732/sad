@@ -58,3 +58,48 @@ def build_generator(name: str, params: dict[str, float], tqdm_enabled: bool = Fa
         raise ValueError(f"Unknown generator name: {name}. Available: {available}") from exc
     return factory(params, tqdm_enabled)
 
+from src.competition.generators.user_recent_genre import UserRecentGenreGenerator
+from src.competition.generators.user_post_incident import UserPostIncidentGenerator
+from src.competition.generators.hybrid_profile import HybridProfileGenerator
+
+
+def _build_user_recent_genre(params: dict[str, float], tqdm_enabled: bool) -> object:
+    return UserRecentGenreGenerator(
+        genre_smoothing=float(params.get("genre_smoothing", 1.0)),
+        show_progress=tqdm_enabled,
+    )
+
+
+def _build_user_post_incident(params: dict[str, float], tqdm_enabled: bool) -> object:
+    return UserPostIncidentGenerator(
+        genre_smoothing=float(params.get("genre_smoothing", 1.0)),
+        author_smoothing=float(params.get("author_smoothing", 1.0)),
+        post_weight=float(params.get("post_weight", 0.7)),
+        show_progress=tqdm_enabled,
+    )
+
+
+def _build_hybrid_profile(params: dict[str, float], tqdm_enabled: bool) -> object:
+    weights = params.get("weights", {})
+    if isinstance(weights, dict):
+        weights = {
+            "genre_before": float(weights.get("genre_before", 0.3)),
+            "author_before": float(weights.get("author_before", 0.3)),
+            "genre_post": float(weights.get("genre_post", 0.2)),
+            "author_post": float(weights.get("author_post", 0.2)),
+        }
+    return HybridProfileGenerator(
+        weights=weights,
+        smoothing=float(params.get("smoothing", 1.0)),
+        show_progress=tqdm_enabled,
+    )
+
+
+GENERATOR_REGISTRY: dict[str, GeneratorFactory] = {
+    "global_popularity": _build_global_popularity,
+    "user_genre": _build_user_genre,
+    "user_author": _build_user_author,
+    "user_recent_genre": _build_user_recent_genre,
+    "user_post_incident": _build_user_post_incident,
+    "hybrid_profile": _build_hybrid_profile,
+}
