@@ -4,145 +4,195 @@ from __future__ import annotations
 import json
 import pickle
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
-import xgboost as xgb
-from catboost import CatBoostClassifier, CatBoostRanker
 
+try:
+    import xgboost as xgb
+except Exception:  # pragma: no cover - optional dependency at runtime
+    xgb = None
+
+try:
+    from catboost import CatBoostClassifier, CatBoostRanker
+except Exception:  # pragma: no cover - optional dependency at runtime
+    CatBoostClassifier = None
+    CatBoostRanker = None
+
+from src.competition.features import build_features_frame
 from src.platform.core.dataset import Dataset
+
+POSITIVE_EVENT_TYPES = (1, 2)
+DEFAULT_RRF_K = 60.0
+
+
+def _prepare_candidates(candidates: pd.DataFrame) -> pd.DataFrame:
+    required = ["user_id", "edition_id", "score", "source"]
+    if candidates.empty:
+        return pd.DataFrame(columns=required)
+
+    df = candidates.copy()
+    for col in required:
+        if col not in df.columns:
+            if col == "score":
+                df[col] = 0.0
+            elif col == "source":
+                df[col] = "unknown"
+            else:
+                raise ValueError(f"Candidates must contain column '{col}'")
+
+    df = df[required].copy()
+    df["user_id"] = pd.to_numeric(df["user_id"], errors="coerce").astype("int64")
+    df["edition_id"] = pd.to_numeric(df["edition_id"], errors="coerce").astype("int64")
+    df["score"] = pd.to_numeric(df["score"], errors="coerce").fillna(0.0).astype(float)
+    df["source"] = df["source"].fillna("unknown").astype(str)
+    return df.drop_duplicates(["user_id", "edition_id", "source", "score"]).reset_index(drop=True)
+
+
+def _source_score_features(candidates: pd.DataFrame, source_weights: dict[str, float]) -> pd.DataFrame:
+    df = _prepare_candidates(candidates)
+    if df.empty:
+        return df
+
+    df["source_weight"] = df["source"].map(source_weights).fillna(1.0).astype(float)
+    df = df.sort_values(["user_id", "source", "score", "edition_id"], ascending=[True, True, False, True]).reset_index(drop=True)
+    df["source_rank"] = df.groupby(["user_id", "source"]).cumcount() + 1
+    df["rrf_score"] = df["source_weight"] / (DEFAULT_RRF_K + df["source_rank"])
+
+    group_keys = ["user_id", "source"]
+    score_min = df.groupby(group_keys)["score"].transform("min")
+    score_max = df.groupby(group_keys)["score"].transform("max")
+    denom = (score_max - score_min).replace(0.0, np.nan)
+    df["score_norm"] = ((df["score"] - score_min) / denom).fillna(1.0)
+    df["weighted_score_norm"] = df["score_norm"] * df["source_weight"]
+    return df
 
 
 class SimpleBlendRanker:
-    """Blend sources with weighted scores and enforce top-k per user."""
+    """Blend sources with reciprocal-rank fusion and stable top-k selection."""
 
     def __init__(self, source_weights: dict[str, float] | None = None) -> None:
-        self.source_weights = source_weights or {}
+        self.source_weights = {str(k): float(v) for k, v in (source_weights or {}).items()}
 
-    def _apply_weights(self, candidates: pd.DataFrame) -> pd.DataFrame:
-        weighted = candidates.copy()
-        weighted["weight"] = weighted["source"].map(self.source_weights).fillna(1.0)
-        weighted["final_score"] = weighted["score"] * weighted["weight"]
-        return weighted
+    def _aggregate_candidates(self, candidates: pd.DataFrame) -> pd.DataFrame:
+        scored = _source_score_features(candidates, self.source_weights)
+        if scored.empty:
+            return pd.DataFrame(columns=["user_id", "edition_id", "final_score"])
+
+        blended = (
+            scored.groupby(["user_id", "edition_id"], as_index=False)
+            .agg(
+                rrf_sum=("rrf_score", "sum"),
+                norm_sum=("weighted_score_norm", "sum"),
+                raw_max=("score", "max"),
+                support_count=("source", "nunique"),
+                source_weight_sum=("source_weight", "sum"),
+            )
+        )
+        blended["final_score"] = (
+            blended["rrf_sum"]
+            + 0.20 * blended["norm_sum"]
+            + 0.03 * blended["support_count"]
+            + 0.01 * blended["source_weight_sum"]
+            + 1e-9 * blended["raw_max"]
+        )
+        return blended[["user_id", "edition_id", "final_score"]].sort_values(
+            ["user_id", "final_score", "edition_id"],
+            ascending=[True, False, True],
+        )
 
     def rank(self, dataset: Dataset, candidates: pd.DataFrame, k: int) -> pd.DataFrame:
-        print(f"\n[SimpleBlendRanker] Starting ranking for {len(dataset.targets_df)} target users...")
-        print(f"[SimpleBlendRanker] Input candidates: {len(candidates)} rows")
-
+        candidates = _prepare_candidates(candidates)
         if candidates.empty:
-            print("[SimpleBlendRanker] ⚠️  WARNING: No candidates provided! Using fallback only.")
             return self._fallback_only(dataset, k)
 
         seen = dataset.seen_positive_df[["user_id", "edition_id"]].drop_duplicates()
-        filtered = candidates.merge(
-            seen.assign(_seen=1),
-            on=["user_id", "edition_id"],
-            how="left",
-        )
+        filtered = candidates.merge(seen.assign(_seen=1), on=["user_id", "edition_id"], how="left")
         filtered = filtered[filtered["_seen"].isna()].drop(columns=["_seen"])
-
-        n_filtered = len(candidates) - len(filtered)
-        print(f"[SimpleBlendRanker] Filtered out {n_filtered} seen-positive interactions")
-        print(f"[SimpleBlendRanker] Candidates after filtering: {len(filtered)} rows")
-
         if filtered.empty:
-            print("[SimpleBlendRanker] ⚠️  WARNING: All candidates were seen positives! Using fallback only.")
             return self._fallback_only(dataset, k)
 
-        filtered = self._apply_weights(filtered)
-        blended = (
-            filtered.groupby(["user_id", "edition_id"], as_index=False)["final_score"]
-            .max()
-            .sort_values(["user_id", "final_score", "edition_id"], ascending=[True, False, True])
-        )
-
+        blended = self._aggregate_candidates(filtered)
         selected = blended.groupby("user_id", group_keys=False).head(k).copy()
         selected["rank"] = selected.groupby("user_id").cumcount() + 1
         selected = selected[["user_id", "edition_id", "rank", "final_score"]]
+        selected = self._apply_fallback(selected, dataset, k)
+        return selected.sort_values(["user_id", "rank", "edition_id"]).reset_index(drop=True)
 
-        users_with_full_k = (selected.groupby("user_id").size() >= k).sum()
-        users_needing_fallback = len(dataset.targets_df) - users_with_full_k
-
-        if users_needing_fallback > 0:
-            print(f"[SimpleBlendRanker] ⚠️  {users_needing_fallback} users have < {k} candidates, applying fallback...")
-
-        completed = self._apply_fallback(selected, dataset, k)
-
-        print(f"[SimpleBlendRanker] ✓ Final output: {len(completed)} rows for {completed['user_id'].nunique()} users")
-        return completed.sort_values(["user_id", "rank"]).reset_index(drop=True)
-
-    def _fallback_only(self, dataset: Dataset, k: int) -> pd.DataFrame:
-        print(f"[SimpleBlendRanker._fallback_only] Generating fallback for {len(dataset.targets_df)} users...")
-
-        rows: list[dict[str, int | float]] = []
-        positives = dataset.interactions_df[dataset.interactions_df["event_type"].isin([1, 2])]
+    def _fallback_candidates(self, dataset: Dataset) -> list[int]:
+        positives = dataset.interactions_df[dataset.interactions_df["event_type"].isin(POSITIVE_EVENT_TYPES)]
         popularity = (
             positives.groupby("edition_id", as_index=False)["user_id"]
             .nunique()
             .rename(columns={"user_id": "pop"})
             .sort_values(["pop", "edition_id"], ascending=[False, True])
         )
-        ranked_editions = popularity["edition_id"].tolist()
-        seen_pairs = set(
-            tuple(x)
-            for x in dataset.seen_positive_df[["user_id", "edition_id"]].drop_duplicates().to_numpy()
-        )
+        return popularity["edition_id"].astype(int).tolist()
 
-        for user_id in dataset.targets_df["user_id"].tolist():
+    def _fallback_only(self, dataset: Dataset, k: int) -> pd.DataFrame:
+        ranked_editions = self._fallback_candidates(dataset)
+        seen_pairs = set(
+            dataset.seen_positive_df[["user_id", "edition_id"]].drop_duplicates().itertuples(index=False, name=None)
+        )
+        rows: list[dict[str, Any]] = []
+        for user_id in dataset.targets_df["user_id"].astype(int).tolist():
             rank = 1
             for edition_id in ranked_editions:
-                if (int(user_id), int(edition_id)) in seen_pairs:
+                pair = (int(user_id), int(edition_id))
+                if pair in seen_pairs:
                     continue
                 rows.append(
                     {
                         "user_id": int(user_id),
                         "edition_id": int(edition_id),
-                        "rank": rank,
+                        "rank": int(rank),
                         "final_score": 0.0,
                     }
                 )
                 rank += 1
                 if rank > k:
                     break
+        return pd.DataFrame(rows, columns=["user_id", "edition_id", "rank", "final_score"])
 
-        print(f"[SimpleBlendRanker._fallback_only] ✓ Generated {len(rows)} fallback rows")
-        return pd.DataFrame(rows)
+    def _apply_fallback(self, selected: pd.DataFrame, dataset: Dataset, k: int) -> pd.DataFrame:
+        selected = selected.copy()
+        target_users = dataset.targets_df[["user_id"]].drop_duplicates().astype({"user_id": "int64"})
+        selected_users = set(selected["user_id"].astype(int).tolist()) if not selected.empty else set()
+        missing_users = target_users[~target_users["user_id"].isin(selected_users)]
+        if not missing_users.empty:
+            selected = pd.concat([
+                selected,
+                missing_users.assign(edition_id=pd.NA, rank=pd.NA, final_score=pd.NA).iloc[0:0],
+            ], ignore_index=True)
 
-    def _apply_fallback(
-        self,
-        selected: pd.DataFrame,
-        dataset: Dataset,
-        k: int,
-    ) -> pd.DataFrame:
-        positives = dataset.interactions_df[dataset.interactions_df["event_type"].isin([1, 2])]
-        popularity = (
-            positives.groupby("edition_id", as_index=False)["user_id"]
-            .nunique()
-            .rename(columns={"user_id": "pop"})
-            .sort_values(["pop", "edition_id"], ascending=[False, True])
-        )
-        popular_editions = popularity["edition_id"].tolist()
+        ranked_editions = self._fallback_candidates(dataset)
         seen_pairs = set(
-            tuple(x)
-            for x in dataset.seen_positive_df[["user_id", "edition_id"]].drop_duplicates().to_numpy()
+            dataset.seen_positive_df[["user_id", "edition_id"]].drop_duplicates().itertuples(index=False, name=None)
         )
-        chosen_pairs = set(tuple(x) for x in selected[["user_id", "edition_id"]].to_numpy())
-        missing_rows: list[dict[str, int | float]] = []
-        by_user_counts = selected.groupby("user_id").size().to_dict()
+        chosen_pairs = set(
+            selected[["user_id", "edition_id"]]
+            .dropna(subset=["edition_id"])
+            .astype({"user_id": "int64", "edition_id": "int64"})
+            .itertuples(index=False, name=None)
+        )
+        by_user_counts = selected.groupby("user_id")["edition_id"].count().to_dict()
+        rows: list[dict[str, Any]] = []
 
-        for user_id in dataset.targets_df["user_id"].tolist():
+        for user_id in target_users["user_id"].astype(int).tolist():
             count = int(by_user_counts.get(int(user_id), 0))
-            rank = count + 1
             if count >= k:
                 continue
-            for edition_id in popular_editions:
+            rank = count + 1
+            for edition_id in ranked_editions:
                 pair = (int(user_id), int(edition_id))
-                if pair in chosen_pairs or pair in seen_pairs:
+                if pair in seen_pairs or pair in chosen_pairs:
                     continue
-                missing_rows.append(
+                rows.append(
                     {
                         "user_id": int(user_id),
                         "edition_id": int(edition_id),
-                        "rank": rank,
+                        "rank": int(rank),
                         "final_score": 0.0,
                     }
                 )
@@ -151,279 +201,245 @@ class SimpleBlendRanker:
                 if rank > k:
                     break
 
-        if missing_rows:
-            print(f"[SimpleBlendRanker._apply_fallback] Added {len(missing_rows)} fallback rows")
-            selected = pd.concat([selected, pd.DataFrame(missing_rows)], ignore_index=True)
-        else:
-            print("[SimpleBlendRanker._apply_fallback] No fallback needed (all users have k candidates)")
-
-        return selected
+        if rows:
+            selected = pd.concat([selected, pd.DataFrame(rows)], ignore_index=True)
+        selected = selected.dropna(subset=["edition_id"]).copy()
+        selected[["user_id", "edition_id", "rank"]] = selected[["user_id", "edition_id", "rank"]].astype("int64")
+        selected["final_score"] = pd.to_numeric(selected["final_score"], errors="coerce").fillna(0.0)
+        return selected[["user_id", "edition_id", "rank", "final_score"]]
 
 
 class MLRanker:
-    """ML-based ranker using trained XGBoost + CatBoost ensemble."""
+    """ML-based ranker that scores aggregated candidates and falls back safely."""
 
     def __init__(
         self,
         model_dir: str = "artifacts/models",
         source_weights: dict[str, float] | None = None,
+        recent_days: int = 30,
     ) -> None:
-        print(f"\n{'=' * 60}")
-        print(f"[MLRanker] INITIALIZING ML RANKER")
-        print(f"{'=' * 60}")
-        print(f"[MLRanker] Model directory: {model_dir}")
+        if xgb is None or CatBoostClassifier is None or CatBoostRanker is None:
+            raise RuntimeError("xgboost/catboost are not available in the environment")
 
         self.model_dir = Path(model_dir)
-        self.source_weights = source_weights or {}
+        self.source_weights = {str(k): float(v) for k, v in (source_weights or {}).items()}
+        self.recent_days = int(recent_days)
 
-        print(f"[MLRanker] Loading ensemble weights...")
-        with open(self.model_dir / "ensemble_weights.json", "r") as f:
+        with open(self.model_dir / "ensemble_weights.json", "r", encoding="utf-8") as f:
             self.weights = json.load(f)
-        print(f"[MLRanker] ✓ Weights: w1={self.weights['w1']}, w2={self.weights['w2']}, alpha={self.weights['alpha']}, beta={self.weights['beta']}")
-
-        print(f"[MLRanker] Loading feature columns...")
         with open(self.model_dir / "feature_cols.pkl", "rb") as f:
-            self.feature_cols = pickle.load(f)
-        print(f"[MLRanker] ✓ {len(self.feature_cols)} features loaded")
+            self.feature_cols = list(pickle.load(f))
 
-        print(f"[MLRanker] Loading XGBoost models...")
         self.xgb_read = xgb.XGBClassifier()
         self.xgb_read.load_model(str(self.model_dir / "xgb_read.json"))
-        print(f"[MLRanker] ✓ xgb_read.json loaded")
-
         self.xgb_any = xgb.XGBClassifier()
         self.xgb_any.load_model(str(self.model_dir / "xgb_any.json"))
-        print(f"[MLRanker] ✓ xgb_any.json loaded")
 
-        print(f"[MLRanker] Loading CatBoost models...")
         self.cb_read = CatBoostClassifier()
         self.cb_read.load_model(str(self.model_dir / "cb_read.cbm"))
-        print(f"[MLRanker] ✓ cb_read.cbm loaded")
-
         self.cb_any = CatBoostClassifier()
         self.cb_any.load_model(str(self.model_dir / "cb_any.cbm"))
-        print(f"[MLRanker] ✓ cb_any.cbm loaded")
-
-        print(f"[MLRanker] Loading CatBoostRanker...")
         self.cb_ranker = CatBoostRanker()
         self.cb_ranker.load_model(str(self.model_dir / "cb_ranker.cbm"))
-        print(f"[MLRanker] ✓ cb_ranker.cbm loaded")
 
-        try:
-            print(f"[MLRanker] Loading collaborative factors...")
-            with open(self.model_dir / "user_factors.pkl", "rb") as f:
+        self.user_factors: dict[int, Any] = {}
+        self.item_factors: dict[int, Any] = {}
+        user_factors_path = self.model_dir / "user_factors.pkl"
+        item_factors_path = self.model_dir / "item_factors.pkl"
+        if user_factors_path.exists() and item_factors_path.exists():
+            with open(user_factors_path, "rb") as f:
                 self.user_factors = pickle.load(f)
-            with open(self.model_dir / "item_factors.pkl", "rb") as f:
+            with open(item_factors_path, "rb") as f:
                 self.item_factors = pickle.load(f)
-            print(f"[MLRanker] ✓ SVD factors loaded ({len(self.user_factors)} users, {len(self.item_factors)} items)")
-        except FileNotFoundError:
-            self.user_factors = {}
-            self.item_factors = {}
-            print(f"[MLRanker] ⚠️  SVD factors not found, skipping collaborative features")
 
-        print(f"{'=' * 60}")
-        print(f"[MLRanker] ✓ ML RANKER READY")
-        print(f"{'=' * 60}\n")
+    def _load_or_build_long_features(self, dataset: Dataset) -> pd.DataFrame:
+        features_path = Path("artifacts/features.parquet")
+        if features_path.exists():
+            try:
+                return pd.read_parquet(features_path)
+            except Exception:
+                pass
+        return build_features_frame(dataset, recent_days=self.recent_days)
+
+    def _aggregate_candidates(self, candidates: pd.DataFrame) -> pd.DataFrame:
+        scored = _source_score_features(candidates, self.source_weights)
+        if scored.empty:
+            return pd.DataFrame(columns=["user_id", "edition_id"])
+
+        agg = (
+            scored.groupby(["user_id", "edition_id"], as_index=False)
+            .agg(
+                gen_score_max=("score", "max"),
+                gen_score_mean=("score", "mean"),
+                gen_score_sum=("score", "sum"),
+                rrf_sum=("rrf_score", "sum"),
+                score_norm_sum=("weighted_score_norm", "sum"),
+                source_count=("source", "nunique"),
+                source_weight_sum=("source_weight", "sum"),
+                best_source_rank=("source_rank", "min"),
+            )
+        )
+        agg["support_density"] = agg["source_weight_sum"] / agg["source_count"].clip(lower=1.0)
+
+        source_flags = pd.crosstab(
+            index=[scored["user_id"], scored["edition_id"]],
+            columns=scored["source"],
+        )
+        if not source_flags.empty:
+            source_flags.columns = [f"src_{str(col)}" for col in source_flags.columns]
+            source_flags = source_flags.reset_index()
+            agg = agg.merge(source_flags, on=["user_id", "edition_id"], how="left")
+        return agg.fillna(0.0)
 
     def _build_features(self, candidates: pd.DataFrame, dataset: Dataset) -> pd.DataFrame:
-        print(f"[MLRanker._build_features] Building features for {len(candidates)} candidates...")
+        base = self._aggregate_candidates(candidates)
+        if base.empty:
+            return base
 
-        df = candidates.copy()
+        long_features = self._load_or_build_long_features(dataset)
 
-        # === 1. Basic aggregates ===
-        try:
-            features_df = pd.read_parquet("artifacts/features.parquet")
+        user_feature_types = [
+            "user_n_interactions",
+            "user_n_read",
+            "user_n_wishlist",
+            "user_read_share",
+        ]
+        edition_feature_types = [
+            "edition_n_interactions",
+            "edition_n_read",
+            "edition_n_wishlist",
+            "edition_read_rate",
+            "edition_wishlist_rate",
+            "edition_popularity_all",
+            "edition_popularity_recent",
+            "edition_popularity_last_year",
+        ]
 
-            user_stats = features_df[
-                features_df["feature_type"].isin([
-                    "user_n_interactions", "user_n_read", "user_n_wishlist", "user_read_share"
-                ])
-            ].pivot(index="user_id", columns="feature_type", values="value").reset_index()
+        user_stats = long_features[long_features["feature_type"].isin(user_feature_types)][["feature_type", "user_id", "value"]]
+        if not user_stats.empty:
+            user_stats = user_stats.pivot(index="user_id", columns="feature_type", values="value").reset_index()
             user_stats.columns.name = None
+            base = base.merge(user_stats, on="user_id", how="left")
 
-            edition_stats = features_df[
-                features_df["feature_type"].isin([
-                    "edition_n_interactions", "edition_n_read", "edition_n_wishlist",
-                    "edition_read_rate", "edition_wishlist_rate"
-                ])
-            ].pivot(index="edition_id", columns="feature_type", values="value").reset_index()
+        edition_stats = long_features[long_features["feature_type"].isin(edition_feature_types)][["feature_type", "edition_id", "value"]]
+        if not edition_stats.empty:
+            edition_stats = edition_stats.pivot(index="edition_id", columns="feature_type", values="value").reset_index()
             edition_stats.columns.name = None
+            base = base.merge(edition_stats, on="edition_id", how="left")
 
-            df = df.merge(user_stats, on="user_id", how="left")
-            df = df.merge(edition_stats, on="edition_id", how="left")
-            print(f"[MLRanker._build_features] ✓ Loaded aggregates from features.parquet")
-        except Exception as e:
-            print(f"[MLRanker._build_features] ⚠️  Could not load features.parquet ({e}), computing on the fly...")
-            positives = dataset.interactions_df[dataset.interactions_df["event_type"].isin([1, 2])]
+        catalog = dataset.catalog_df[
+            [
+                "edition_id",
+                "book_id",
+                "author_id",
+                "publisher_id",
+                "language_id",
+                "publication_year",
+                "age_restriction",
+            ]
+        ].drop_duplicates()
+        base = base.merge(catalog, on="edition_id", how="left")
 
-            user_stats = positives.groupby("user_id").agg(
-                user_n_interactions=("edition_id", "nunique"),
-                user_n_read=("event_type", lambda x: (x == 2).sum()),
-                user_n_wishlist=("event_type", lambda x: (x == 1).sum()),
-            ).reset_index()
-            user_stats["user_read_share"] = user_stats["user_n_read"] / (user_stats["user_n_interactions"] + 1e-6)
-
-            edition_stats = positives.groupby("edition_id").agg(
-                edition_n_interactions=("user_id", "nunique"),
-                edition_n_read=("event_type", lambda x: (x == 2).sum()),
-                edition_n_wishlist=("event_type", lambda x: (x == 1).sum()),
-            ).reset_index()
-            edition_stats["edition_read_rate"] = edition_stats["edition_n_read"] / (edition_stats["edition_n_interactions"] + 1e-6)
-            edition_stats["edition_wishlist_rate"] = edition_stats["edition_n_wishlist"] / (edition_stats["edition_n_interactions"] + 1e-6)
-
-            df = df.merge(user_stats, on="user_id", how="left")
-            df = df.merge(edition_stats, on="edition_id", how="left")
-
-        # === 2. Interaction features ===
-        train_set = set(
-            dataset.interactions_df[["user_id", "edition_id"]]
-            .drop_duplicates()
-            .itertuples(index=False, name=None)
-        )
-        df["has_interacted"] = df.apply(
-            lambda r: int((r["user_id"], r["edition_id"]) in train_set), axis=1
-        )
-
-        # === 3. Genre features ===
-        edition_to_book = dataset.catalog_df[["edition_id", "book_id"]].drop_duplicates()
-        df = df.merge(edition_to_book, on="edition_id", how="left")
-
-        book_main_genre = (
+        main_genre = (
             dataset.book_genres_df.groupby("book_id")["genre_id"]
-            .agg(lambda x: x.mode().iloc[0] if len(x.mode()) > 0 else -1)
+            .agg(lambda x: x.mode().iloc[0] if not x.mode().empty else pd.NA)
             .reset_index()
-            .rename(columns={"genre_id": "genre"})
+            .rename(columns={"genre_id": "main_genre_id"})
         )
-        df = df.merge(book_main_genre, on="book_id", how="left")
+        base = base.merge(main_genre, on="book_id", how="left")
 
-        # === ИСПРАВЛЕНО: preferred_genre ===
-        user_genre_counts = (
-            dataset.interactions_df[dataset.interactions_df["event_type"].isin([1, 2])]
-            .merge(edition_to_book, on="edition_id")
-            .merge(book_main_genre, on="book_id")
-            .groupby(["user_id", "genre"])["edition_id"]
-            .count()
-            .reset_index(name="count")
-        )
+        def _top_pref(feature_type: str, entity_col: str, target_name: str) -> pd.DataFrame:
+            pref = long_features[long_features["feature_type"] == feature_type][["user_id", entity_col, "value"]].copy()
+            if pref.empty:
+                return pd.DataFrame(columns=["user_id", target_name])
+            pref = pref.sort_values(["user_id", "value", entity_col], ascending=[True, False, True])
+            pref = pref.groupby("user_id", as_index=False).head(1)[["user_id", entity_col]]
+            return pref.rename(columns={entity_col: target_name})
 
-        if not user_genre_counts.empty:
-            user_genre_pref = user_genre_counts.loc[
-                user_genre_counts.groupby("user_id")["count"].idxmax()
-            ][["user_id", "genre"]].rename(columns={"genre": "preferred_genre"})
+        base = base.merge(_top_pref("user_genre_profile", "genre_id", "preferred_genre_id"), on="user_id", how="left")
+        base = base.merge(_top_pref("user_author_profile", "author_id", "preferred_author_id"), on="user_id", how="left")
+        base = base.merge(_top_pref("user_publisher_profile", "publisher_id", "preferred_publisher_id"), on="user_id", how="left")
+        base = base.merge(_top_pref("user_language_profile", "language_id", "preferred_language_id"), on="user_id", how="left")
+
+        base["genre_match"] = (base["main_genre_id"] == base["preferred_genre_id"]).fillna(False).astype(int)
+        base["author_match"] = (base["author_id"] == base["preferred_author_id"]).fillna(False).astype(int)
+        base["publisher_match"] = (base["publisher_id"] == base["preferred_publisher_id"]).fillna(False).astype(int)
+        base["language_match"] = (base["language_id"] == base["preferred_language_id"]).fillna(False).astype(int)
+
+        any_interactions = dataset.interactions_df[["user_id", "edition_id"]].drop_duplicates().assign(has_interacted=1)
+        base = base.merge(any_interactions, on=["user_id", "edition_id"], how="left")
+        base["has_interacted"] = base["has_interacted"].fillna(0).astype(int)
+
+        if self.user_factors and self.item_factors:
+            def _mf_score(row: pd.Series) -> float:
+                user_vec = self.user_factors.get(int(row["user_id"]))
+                item_vec = self.item_factors.get(int(row["edition_id"]))
+                if user_vec is None or item_vec is None:
+                    return 0.0
+                try:
+                    return float(np.dot(np.asarray(user_vec), np.asarray(item_vec)))
+                except Exception:
+                    return 0.0
+
+            base["mf_score"] = base.apply(_mf_score, axis=1)
         else:
-            user_genre_pref = pd.DataFrame(columns=["user_id", "preferred_genre"])
+            base["mf_score"] = 0.0
 
-        df = df.merge(user_genre_pref, on="user_id", how="left")
-        df["genre_match"] = (df["genre"] == df["preferred_genre"]).fillna(0).astype(int)
-        print(f"[MLRanker._build_features] ✓ Added genre features")
-
-        # === 4. Source features ===
-        if "source" in df.columns:
-            source_dummies = pd.get_dummies(df["source"], prefix="src")
-            df = pd.concat([df, source_dummies], axis=1)
-            print(f"[MLRanker._build_features] ✓ Added {len(source_dummies.columns)} source one-hot features")
-
-        # === 5. Generator score ===
-        if "score" in df.columns:
-            df["gen_score"] = df["score"]
-
-        # === 6. Fill missing ===
-        df = df.fillna(0)
-
-        # === 7. Ensure all feature columns exist ===
         for col in self.feature_cols:
-            if col not in df.columns:
-                df[col] = 0
+            if col not in base.columns:
+                base[col] = 0.0
 
-        print(f"[MLRanker._build_features] ✓ Built {len(self.feature_cols)} features")
-        return df
+        numeric_cols = [col for col in self.feature_cols if col not in {"user_id", "edition_id"}]
+        for col in numeric_cols:
+            base[col] = pd.to_numeric(base[col], errors="coerce").fillna(0.0)
+
+        return base
 
     def rank(self, dataset: Dataset, candidates: pd.DataFrame, k: int) -> pd.DataFrame:
-        print(f"\n{'=' * 60}")
-        print(f"[MLRanker] STARTING ML RANKING")
-        print(f"{'=' * 60}")
-        print(f"[MLRanker] Target users: {len(dataset.targets_df)}")
-        print(f"[MLRanker] Input candidates: {len(candidates)} rows")
-
+        candidates = _prepare_candidates(candidates)
         if candidates.empty:
-            print("[MLRanker] ⚠️  WARNING: No candidates provided! Using fallback only.")
             return self._fallback_only(dataset, k)
 
         seen = dataset.seen_positive_df[["user_id", "edition_id"]].drop_duplicates()
-        filtered = candidates.merge(
-            seen.assign(_seen=1),
-            on=["user_id", "edition_id"],
-            how="left",
-        )
+        filtered = candidates.merge(seen.assign(_seen=1), on=["user_id", "edition_id"], how="left")
         filtered = filtered[filtered["_seen"].isna()].drop(columns=["_seen"])
-
-        n_filtered = len(candidates) - len(filtered)
-        print(f"[MLRanker] Filtered out {n_filtered} seen-positive interactions")
-        print(f"[MLRanker] Candidates after filtering: {len(filtered)} rows")
-
         if filtered.empty:
-            print("[MLRanker] ⚠️  WARNING: All candidates were seen positives! Using fallback only.")
             return self._fallback_only(dataset, k)
 
         df_features = self._build_features(filtered, dataset)
+        if df_features.empty:
+            return self._fallback_only(dataset, k)
 
-        X_test = df_features[self.feature_cols]
-        print(f"[MLRanker] Feature matrix shape: {X_test.shape}")
+        X_test = df_features[self.feature_cols].copy()
+        for col in X_test.columns:
+            X_test[col] = pd.to_numeric(X_test[col], errors="coerce").fillna(0.0)
 
-        print(f"[MLRanker] Making predictions with XGBoost...")
         p_read_xgb = self.xgb_read.predict_proba(X_test)[:, 1]
         p_any_xgb = self.xgb_any.predict_proba(X_test)[:, 1]
         score_xgb = self.weights["w1"] * p_read_xgb + self.weights["w2"] * p_any_xgb
 
-        print(f"[MLRanker] Making predictions with CatBoost...")
         p_read_cb = self.cb_read.predict_proba(X_test)[:, 1]
         p_any_cb = self.cb_any.predict_proba(X_test)[:, 1]
         score_cb = self.weights["w1"] * p_read_cb + self.weights["w2"] * p_any_cb
 
-        print(f"[MLRanker] Making predictions with CatBoostRanker...")
         score_rank = self.cb_ranker.predict(X_test)
 
-        print(f"[MLRanker] Combining predictions (ensemble)...")
-        base_ens = self.weights["alpha"] * score_xgb + (1 - self.weights["alpha"]) * score_cb
-        final_pred = (1 - self.weights["beta"]) * base_ens + self.weights["beta"] * score_rank
+        base_ens = self.weights["alpha"] * score_xgb + (1.0 - self.weights["alpha"]) * score_cb
+        final_pred = (1.0 - self.weights["beta"]) * base_ens + self.weights["beta"] * score_rank
 
-        df_features["final_score"] = final_pred
-
-        blended = (
-            df_features.groupby(["user_id", "edition_id"], as_index=False)["final_score"]
-            .max()
-            .sort_values(["user_id", "final_score", "edition_id"], ascending=[True, False, True])
-        )
-
-        selected = blended.groupby("user_id", group_keys=False).head(k).copy()
+        scored = df_features[["user_id", "edition_id"]].copy()
+        scored["final_score"] = final_pred
+        scored = scored.sort_values(["user_id", "final_score", "edition_id"], ascending=[True, False, True])
+        selected = scored.groupby("user_id", group_keys=False).head(k).copy()
         selected["rank"] = selected.groupby("user_id").cumcount() + 1
         selected = selected[["user_id", "edition_id", "rank", "final_score"]]
-
-        users_with_full_k = (selected.groupby("user_id").size() >= k).sum()
-        users_needing_fallback = len(dataset.targets_df) - users_with_full_k
-
-        if users_needing_fallback > 0:
-            print(f"[MLRanker] ⚠️  {users_needing_fallback} users have < {k} candidates, applying fallback...")
-
-        completed = self._apply_fallback(selected, dataset, k)
-
-        print(f"[MLRanker] ✓ Final output: {len(completed)} rows for {completed['user_id'].nunique()} users")
-        print(f"{'=' * 60}")
-        print(f"[MLRanker] ✓ ML RANKING COMPLETE")
-        print(f"{'=' * 60}\n")
-
-        return completed.sort_values(["user_id", "rank"]).reset_index(drop=True)
+        selected = self._apply_fallback(selected, dataset, k)
+        return selected.sort_values(["user_id", "rank", "edition_id"]).reset_index(drop=True)
 
     def _fallback_only(self, dataset: Dataset, k: int) -> pd.DataFrame:
-        print(f"[MLRanker._fallback_only] Generating fallback for {len(dataset.targets_df)} users...")
         return SimpleBlendRanker(self.source_weights)._fallback_only(dataset, k)
 
-    def _apply_fallback(
-        self,
-        selected: pd.DataFrame,
-        dataset: Dataset,
-        k: int,
-    ) -> pd.DataFrame:
+    def _apply_fallback(self, selected: pd.DataFrame, dataset: Dataset, k: int) -> pd.DataFrame:
         return SimpleBlendRanker(self.source_weights)._apply_fallback(selected, dataset, k)
 
 
@@ -434,19 +450,11 @@ def rank_predictions(
     k: int,
     ranker_type: str = "ml",
     model_dir: str = "artifacts/models",
+    recent_days: int = 30,
 ) -> pd.DataFrame:
-    """Rank candidate set using configured blend strategy."""
-    print(f"\n{'=' * 60}")
-    print(f"[rank_predictions] RANKING STAGE STARTED")
-    print(f"{'=' * 60}")
-    print(f"[rank_predictions] Requested ranker type: {ranker_type.upper()}")
-    print(f"[rank_predictions] Target users: {len(dataset.targets_df)}")
-    print(f"[rank_predictions] Input candidates: {len(candidates)} rows")
-    print(f"{'=' * 60}\n")
-
+    """Rank candidate set using configured strategy and safe fallback."""
     use_ml_ranker = False
-
-    if ranker_type == "ml":
+    if ranker_type == "ml" and xgb is not None and CatBoostClassifier is not None and CatBoostRanker is not None:
         model_path = Path(model_dir)
         required_files = [
             "xgb_read.json",
@@ -457,42 +465,11 @@ def rank_predictions(
             "ensemble_weights.json",
             "feature_cols.pkl",
         ]
-
-        missing_files = []
-        for file in required_files:
-            if not (model_path / file).exists():
-                missing_files.append(file)
-
-        if missing_files:
-            print(f"[rank_predictions] ⚠️  ML RANKER NOT AVAILABLE")
-            print(f"[rank_predictions] Reason: Missing model files:")
-            for file in missing_files:
-                print(f"[rank_predictions]   - {model_path / file}")
-            print(f"[rank_predictions] Falling back to SimpleBlendRanker")
-            print(f"[rank_predictions] To use ML ranker, run training notebook first:")
-            print(f"[rank_predictions]   uv run jupyter notebooks/train_ranker.ipynb")
-            use_ml_ranker = False
-        else:
-            print(f"[rank_predictions] ✓ All model files found")
-            use_ml_ranker = True
-    else:
-        print(f"[rank_predictions] SimpleBlendRanker requested in config")
-        use_ml_ranker = False
+        use_ml_ranker = all((model_path / file_name).exists() for file_name in required_files)
 
     if use_ml_ranker:
-        print(f"[rank_predictions] ✓ Using ML RANKER (XGBoost + CatBoost ensemble)")
-        ranker = MLRanker(model_dir=model_dir, source_weights=source_weights)
+        ranker = MLRanker(model_dir=model_dir, source_weights=source_weights, recent_days=recent_days)
     else:
-        print(f"[rank_predictions] ✓ Using SimpleBlendRanker (heuristic baseline)")
-        ranker = SimpleBlendRanker(
-            source_weights={key: float(value) for key, value in source_weights.items()}
-        )
+        ranker = SimpleBlendRanker(source_weights=source_weights)
 
-    print(f"\n[rank_predictions] Calling ranker.rank()...\n")
-    result = ranker.rank(dataset=dataset, candidates=candidates, k=int(k))
-
-    print(f"\n{'=' * 60}")
-    print(f"[rank_predictions] ✓ RANKING STAGE COMPLETE")
-    print(f"{'=' * 60}\n")
-
-    return result
+    return ranker.rank(dataset=dataset, candidates=candidates, k=int(k))
