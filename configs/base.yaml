@@ -1,3 +1,4 @@
+
 imports:
   - system.yaml
 
@@ -17,13 +18,18 @@ candidates:
     - name: user_author
       params:
         author_smoothing: 1.0
+    - name: recent_author
+      params:
+        recent_days: 30
+        author_smoothing: 1.0
 
 ranking:
   source_weights:
     global_popularity: 1.0
     user_genre: 1.0
     user_author: 1.0
+    recent_author: 0.35
+
 
 validation:
   pseudo_incident_days: 14
-
